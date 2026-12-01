@@ -10,6 +10,11 @@ use \ethos\crm;
  */
 const ACCOUNTS_PER_PAGE = 20;
 
+/**
+ * Events (fut_projeto) imported per migration chunk, in the events phase.
+ */
+const EVENTS_PER_PAGE = 100;
+
 function inside_wp_cli () {
     return class_exists( '\WP_CLI' );
 }
@@ -557,19 +562,42 @@ function cycle_account_filters(): array {
 }
 
 /**
- * Fingerprint of the accounts page query for a given page size.
+ * CRM filters for the events (fut_projeto) phase of a migration cycle.
  *
- * Persisted in the cycle state: when a deploy changes the query shape
- * (filters, order, page size), the running cycle restarts from page 1
- * instead of continuing over inconsistent offsets.
+ * Deliberately empty: inactive events (statuscode = 2) must reach the importer
+ * too, because update_event_on_wp() deletes the mirrored WP post when it sees
+ * one. Pre-filtering them server side would leave deactivated events published
+ * in WP forever. The importer skips what it cannot handle.
+ *
+ * Keep in sync with create_event_on_wp()/update_event_on_wp() (Dynamics plugin).
  */
-function cycle_query_signature( int $per_page ): string {
+function cycle_events_filters(): array {
+    return [];
+}
+
+/**
+ * Fingerprint of the whole cycle query — accounts AND events phases.
+ *
+ * Persisted in the cycle state: when a deploy changes the shape of either
+ * query (filters, order, page size), the running cycle restarts from page 1
+ * of the accounts phase instead of continuing over inconsistent offsets.
+ */
+function cycle_query_signature(): string {
     return md5( serialize( [
-        'entity'   => 'account',
-        'filters'  => cycle_account_filters(),
-        'orderby'  => [ 'name', 'accountid' ],
-        'order'    => 'ASC',
-        'per_page' => $per_page,
+        'accounts' => [
+            'entity'   => 'account',
+            'filters'  => cycle_account_filters(),
+            'orderby'  => [ 'name', 'accountid' ],
+            'order'    => 'ASC',
+            'per_page' => ACCOUNTS_PER_PAGE,
+        ],
+        'events'   => [
+            'entity'   => 'fut_projeto',
+            'filters'  => cycle_events_filters(),
+            'orderby'  => [ 'fut_name', 'fut_projetoid' ],
+            'order'    => 'ASC',
+            'per_page' => EVENTS_PER_PAGE,
+        ],
     ] ) );
 }
 
@@ -691,6 +719,76 @@ function process_accounts_page( array $state ): array|null {
 }
 
 /**
+ * Processes a single page of events (fut_projeto), the second phase of a
+ * migration cycle.
+ *
+ * Each entity flows through the theme's import_fut_projeto(), which is
+ * idempotent: creates the tribe_events post when new, updates it when the CRM
+ * modifiedon advanced, silently skips unchanged events and deletes the WP post
+ * of events that became inactive (statuscode = 2) in the CRM.
+ *
+ * @param array $state Current cycle state.
+ *
+ * @return array|null The next cycle state (page advanced, counters merged,
+ *                    transient 'finished' key telling whether the cycle is
+ *                    complete), or null when the CRM page could not be fetched.
+ */
+function process_events_page( array $state ): array|null {
+    $page         = (int) $state['page'];
+    $force_update = ! empty( $state['force'] );
+
+    $result = \hacklabr\get_crm_entities_page( 'fut_projeto', [
+        'page'     => $page,
+        'per_page' => EVENTS_PER_PAGE,
+        'orderby'  => 'fut_name',
+        'order'    => 'ASC',
+        'filters'  => cycle_events_filters(),
+    ] );
+
+    if ( $result === null ) {
+        return null;
+    }
+
+    log_message( "Running events page $page." );
+
+    foreach ( $result->Entities ?? [] as $event ) {
+        $event_name = $event->Attributes['fut_name'] ?? $event->Id;
+
+        try {
+            $post_id = crm\import_fut_projeto( $event, $force_update );
+
+            if ( $post_id ) {
+                $state['processed_events']++;
+
+                if ( 0 === $state['processed_events'] % 50 ) {
+                    crm\free_runtime_memory();
+                }
+            } else {
+                // import_fut_projeto() returns null for: unchanged since the
+                // last sync, inactive in the CRM (post deleted), or events the
+                // importer refuses (e.g. missing realização/término dates).
+                $missing_dates = empty( $event->Attributes['fut_dt_realizacao'] )
+                    || empty( $event->Attributes['fut_dt_dataehoratermino'] );
+                $inactive = (int) ( $event->Attributes['statuscode'] ?? 0 ) === 2;
+
+                $reason = $inactive ? 'inactive in the CRM (statuscode = 2)'
+                    : ( $missing_dates ? 'missing realização/término dates' : 'unchanged since the last sync' );
+
+                log_message( "\tSkipped event {$event_name} ({$event->Id}): {$reason}." );
+            }
+        } catch ( \Throwable $err ) {
+            log_message( "\tErro ao importar o evento {$event_name} ({$event->Id}): {$err->getMessage()}", 'error' );
+            $state['total_errors']++;
+        }
+    }
+
+    $state['page'] = $page + 1;
+    $state['finished'] = ! $result->MoreRecords;
+
+    return $state;
+}
+
+/**
  * Ends a completed cycle: runs the inactive-accounts cleanup (with the
  * usual safety guards, computed over the whole cycle) and records the last
  * run statistics.
@@ -716,7 +814,7 @@ function finalize_cycle( array $state ): void {
         update_option( '_ethos_migration_last_active_accounts', $current_active );
     }
 
-    log_message( "Finished importing {$state['total_count']} contacts, with {$state['total_errors']} errors.", 'success' );
+    log_message( "Finished importing {$state['total_count']} contacts and " . (int) ( $state['processed_events'] ?? 0 ) . " events, with {$state['total_errors']} errors.", 'success' );
 
     update_option( '_ethos_migration_last_run', [
         'started'         => $state['started'],
@@ -724,6 +822,7 @@ function finalize_cycle( array $state ): void {
         'duration_s'      => round( microtime( true ) - (float) $state['started_ts'], 1 ),
         'active_accounts' => $current_active,
         'contacts'        => (int) $state['total_count'],
+        'events'          => (int) ( $state['processed_events'] ?? 0 ),
         'errors'          => (int) $state['total_errors'],
         'cleanup'         => $cleanup,
         'status'          => 'completed',
@@ -751,6 +850,7 @@ function abort_cycle( array $state, string $reason ): void {
         'duration_s'      => round( microtime( true ) - (float) $state['started_ts'], 1 ),
         'active_accounts' => count( $state['active_account_ids'] ),
         'contacts'        => (int) $state['total_count'],
+        'events'          => (int) ( $state['processed_events'] ?? 0 ),
         'errors'          => (int) $state['total_errors'],
         'cleanup'         => [ 'status' => 'skipped', 'reason' => 'cycle-aborted' ],
         'status'          => 'aborted',
@@ -777,22 +877,27 @@ function run_migration_chunk(): string {
         return 'idle';
     }
 
-    $per_page = (int) ( $state['per_page'] ?? ACCOUNTS_PER_PAGE );
+    $phase = ( $state['phase'] ?? 'accounts' ) === 'events' ? 'events' : 'accounts';
+    $expected_per_page = ( $phase === 'events' ) ? EVENTS_PER_PAGE : ACCOUNTS_PER_PAGE;
 
     /*
-     * ACCOUNTS_PER_PAGE is the single source of truth for the page size:
-     * when a deploy changes the constant, the persisted page offsets no
-     * longer match the new page size, so the cycle restarts from page 1.
+     * cycle_query_signature() is the single source of truth for the query
+     * shape of BOTH phases (entity, filters, order, page size): when a deploy
+     * changes any of them, the persisted page offsets no longer match, so the
+     * cycle restarts from page 1 of the accounts phase.
      */
-    $restart = ( $state['query_signature'] ?? '' ) !== cycle_query_signature( $per_page )
-        || $per_page !== ACCOUNTS_PER_PAGE;
+    $restart = ( $state['query_signature'] ?? '' ) !== cycle_query_signature()
+        || (int) ( $state['per_page'] ?? 0 ) !== $expected_per_page;
 
     if ( $restart ) {
         log_message( 'Cycle query signature or page size changed (deploy?); restarting the cycle from page 1.', 'warning' );
         $state = start_cycle( ! empty( $state['force'] ) );
+        $phase = 'accounts';
     }
 
-    $new_state = process_accounts_page( $state );
+    $new_state = ( $phase === 'events' )
+        ? process_events_page( $state )
+        : process_accounts_page( $state );
 
     if ( $new_state === null ) {
         $failures = (int) ( $state['consecutive_failures'] ?? 0 ) + 1;
@@ -803,13 +908,28 @@ function run_migration_chunk(): string {
         }
 
         update_cycle_state( [ 'consecutive_failures' => $failures ] );
-        log_message( "[cycle page {$state['page']}] Fetch failed; will retry (attempt {$failures}/3).", 'error' );
+        log_message( "[{$state['phase']} page {$state['page']}] Fetch failed; will retry (attempt {$failures}/3).", 'error' );
 
         return 'running';
     }
 
     $finished = ! empty( $new_state['finished'] );
     unset( $new_state['finished'] );
+
+    /*
+     * The accounts phase ends with the last accounts page; the cycle then
+     * continues with the events (fut_projeto) phase before finalizing, so
+     * finalize_cycle() (cleanup + statistics) runs once, over both phases.
+     */
+    if ( $finished && ( $new_state['phase'] ?? 'accounts' ) === 'accounts' ) {
+        $new_state['phase']            = 'events';
+        $new_state['page']             = 1;
+        $new_state['per_page']         = EVENTS_PER_PAGE;
+        $new_state['processed_events'] = (int) ( $new_state['processed_events'] ?? 0 );
+        $finished                      = false;
+
+        log_message( "Accounts phase finished ({$new_state['processed_accounts']} accounts); starting the events (fut_projeto) phase." );
+    }
 
     $new_state['consecutive_failures'] = 0;
     update_cycle_state( $new_state );
@@ -862,7 +982,7 @@ function incremental_migration_command( array $args = [], array $assoc_args = []
 
         if ( empty( $state ) ) {
             $state = start_cycle( $force_update );
-            log_message( "Started a new migration cycle" . ( $force_update ? ' with --force' : '' ) . " (" . ACCOUNTS_PER_PAGE . " accounts per page)." );
+            log_message( "Started a new migration cycle" . ( $force_update ? ' with --force' : '' ) . " (" . ACCOUNTS_PER_PAGE . " accounts and " . EVENTS_PER_PAGE . " events per page)." );
         } elseif ( $force_update ) {
             log_message( "Discarding the in-progress cycle (was at page {$state['page']}) to start a forced one.", 'warning' );
             $state = start_cycle( true );
